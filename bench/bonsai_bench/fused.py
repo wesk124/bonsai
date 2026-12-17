@@ -237,6 +237,10 @@ def _check(flag):
 
 
 def encode_cache(cache: Any, precision: Precision) -> PackedCache:
+    return encode_cache_into(cache, precision, None)
+
+
+def encode_cache_into(cache: Any, precision: Precision, destination: torch.Tensor | None) -> PackedCache:
     work, layers, cursor, device = [], [], 0, None
     for i, pair in enumerate(_layers(cache)):
         codec = precision.codec_for_layer(i)
@@ -256,7 +260,16 @@ def encode_cache(cache: Any, precision: Precision) -> PackedCache:
     if not work:
         raise ValueError("cannot encode an empty cache")
     with torch.cuda.device(device):
-        buffer = torch.empty(cursor, dtype=torch.uint8, device=device)
+        if destination is None:
+            buffer = torch.empty(cursor, dtype=torch.uint8, device=device)
+        else:
+            if destination.dtype != torch.uint8 or destination.ndim != 1 or not destination.is_contiguous():
+                raise ValueError("destination must be a contiguous 1D uint8 tensor")
+            if _cuda(destination.device) != device:
+                raise ValueError("destination buffer must be on the same CUDA device as the KV cache")
+            if destination.numel() < cursor:
+                raise ValueError(f"destination buffer ({destination.numel()} B) smaller than encoded cache ({cursor} B)")
+            buffer = destination[:cursor]
         quantized = any(m["bits"] != 16 for _, m, _ in work)
         error = torch.zeros((), dtype=torch.int32, device=device) if quantized else None
         for x, m, offset in work:

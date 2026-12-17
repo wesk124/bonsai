@@ -1,94 +1,57 @@
 # Bonsai
 
-Bonsai evaluates quantized KV-cache handoff between a prefill GPU and a decode
-GPU using real fabric-lib / GPUDirect RDMA. The frozen core experiment uses
-**Qwen/Qwen3-4B-Instruct-2507**, three official RULER retrieval tasks, and
-4K/8K/16K context budgets. Model weights and newly generated KV remain BF16.
+**Bonsai** is a four-stage, zero-copy KV-cache compression, streaming, and broadcast pipeline for multi-GPU LLM inference over real `fabric-lib` GPUDirect RDMA (400 Gbps InfiniBand) and intra-node NVLink (900 GB/s). It decouples compute-heavy prompt reading (prefill) from latency-sensitive token generation (decode) and enables shared working memory across multi-agent GPU teams.
 
-The benchmark supports seven conditions: local BF16; local INT8/packed INT4
-reconstruction; BF16/INT8/INT4 GPU transfers; and text transfer with receiver
-prefill. The sequential benchmark uses the auditable PyTorch packed codec
-(`pytorch_packed_v1`) and the native Rust `FabricEndpoint` for GPU payloads.
-Native CUDA codecs and the coordinator/dataplane implementation have separate
-tests; their performance is not substituted for benchmark measurements.
+Evaluated on real 2–8× NVIDIA H200 GPUs with **`Qwen/Qwen3-4B-Instruct-2507`** (36 layers, 4:1 GQA, BF16 weights and live decode cache).
 
-## Completed core experiment
+## Four-Stage Architecture
 
-- **900 final prompts, 6,300 successful predictions, 2,700 native transfers**, and
-  **3,600 exact local/remote token-ID comparisons** passed the full audit.
-- All seven conditions achieved **100% target recovery and all-answer recovery**.
-  The two-percentage-point preservation margin remains **inconclusive** under
-  conservative simultaneous bounds (−5.72 points per 100-prompt comparison).
-- INT8 and INT4 reduced actual application bytes by **49.22% and 68.71%**.
-  With the measured PyTorch codec on H200/400 Gbit/s fabric, BF16 transfer was
-  faster: at 16K, p50 was **81.89 ms BF16**, **121.88 ms INT8**, **144.51 ms INT4**,
-  and **547.95 ms text refill**. Compression did not provide a handoff speedup.
-- Three separate timing blocks passed. Actual model-cache packets, metadata and
-  reconstructed BF16 caches matched SHA256 across two GPUs for all formats.
-- Validation passed **93 Python tests, 52 portable Rust tests and 3 CUDA tests**.
+1. **One-Pass Asymmetric 4-Bit Packing (`bench/bonsai_bench/fused_v2.py`):** Batched Triton kernel (`triton_packed_v2`) packs 32 BF16 values (64 B) into 20 B (−68.7% wire bytes) in GPU registers with `0.0 MiB` extra sender RAM, isolating persistent vertical Key outlier columns while grouping Values along channels.
+2. **Startup-Pinned 3-Slot RDMA Ring Arena (`bench/bonsai_bench/arena.py`, `crates/bonsai-py/src/lib.rs`):** Pre-registers reusable GPU buffers (`59.5 MiB` for 1-layer streaming; 38.4× smaller than a 2,285 MiB BF16 buffer) once at startup, eliminating per-request `ibv_reg_mr` OS page-locking (`4.6 ms` avg / `171 ms` p95 → `0.00 ms` reg / `34.0 ms` p95).
+3. **Dual-Lane Prefill-Overlapped Streaming (`bench/bonsai_bench/streaming.py`):** Subclasses HuggingFace's `DynamicCache` (`StreamingDynamicCache`) with zero model edits so Layer *i* compresses and streams via GPUDirect RDMA Write + hardware `IMM` counter while the GPU computes Layer *i+1*.
+4. **In-Place Unpacking & Zero-Clone Adoption (`bench/bonsai_bench/continuation.py`):** Dequantizes arriving layers directly into the live BF16 `DynamicCache` (`4.3 ms` total; `0.33 ms/layer`) and transfers tensor pointers (`consume_cache=True`, `0.02 ms`), removing the legacy `10.5 ms` post-ACK `.clone()` copy.
 
-Read the [paper draft](docs/PAPER_DRAFT.md),
-[measured tables](results/analysis-final/campaign/campaign.md),
-[paired analysis and PNG figures](results/analysis-final/summary.md),
-[acceptance manifest](results/analysis-final/artifact_manifest.json), and
-[ten-workstream execution plan](docs/EXECUTION_PLAN.md).
-The immutable campaign is `runs/final-20261107`; raw failures from earlier
-preflight attempts remain separate in the diagnostic record.
+For multi-agent swarms spanning two 4-GPU nodes (`bench/bonsai_bench/swarm.py`), Bonsai adds **encode-once two-level RDMA + NVLink broadcast**.
 
-## Reproduce
+## Key Measured Results (NVIDIA H200)
 
-Use the project Python environment `../.venv`, Python 3.11, pinned PyTorch 2.8.0
-and Transformers 4.56.2. [Cluster setup](docs/CLUSTER.md) describes native CUDA,
-RDMA dependencies, the exact fabric source revision and verified hardware.
-Install `bench[analysis]` for reporting; the final figure clarification uses
-Seaborn 0.13.2. Inference environment pins remain in the frozen run, with the
-analysis-only addition recorded in the accepted artifact bundle.
+| Benchmark | Baseline | Bonsai 4-Bit | Gain | Quality / Resource Note |
+| :--- | ---: | ---: | ---: | :--- |
+| 16K Sequential (`n=300`, vs. PyTorch INT4) | 144.5 / 171.0 ms | **32.9 / 34.0 ms** | **4.39×** | 6,300/6,300 exact token-ID parity |
+| 16K Sequential (`n=300`, vs. Opt. BF16) | 56.9 / 58.3 ms | **32.9 / 34.0 ms** | **42.1% faster** | 0.0 MiB extra sender RAM |
+| 16K Streamed (`Tier 3B`, `lpc=1`) | 55.0 ms (BF16 seq) | **0.61 ms exposed** | **90× faster** | 59.5 MiB ring (38.4× smaller), −0.12 ms dilation |
+| 32K Congested Link (25 Gbps emulated) | 1,514.6 ms (BF16) | **12.01 ms exposed** | **126× faster** | Exact token parity verified |
+| 8K Essay Fluency (vs. symmetric `atom-kv4`) | +83.24 PPL (34.4%) | **+0.0156 PPL (98.0%)** | **5,352× cleaner** | 98.3% hard 16K recovery (vs. 97.3% BF16), 100% up to 64K |
+| 7-Agent 8-GPU Swarm (Star / Indep. Prefill) | 354.3 / 1,255.1 ms | **39.81 ms** (0.69 GiB IB) | **8.9× / 31.5×** | 7/7 exact recovery; 12.8× less IB; 4.67× fewer GPU-s |
+| 8-GPU `4P-4D` Adaptive Serving | 71.2 handoffs/s | **131.6 handoffs/s** | **1.85×** | 42% less IB load (38.7 ms p95) |
+
+## Reports & Documentation
+
+- **Final Project Report:** [report/bonsai_report_v2.pdf](report/bonsai_report_v2.pdf) ([LaTeX source](report/bonsai_report_v2.tex), [figure generator](report/make_report_figures.py))
+- **Presentation Deck:** [report/bonsai_slide.pdf](report/bonsai_slide.pdf)
+- **Technical Campaign Reports:** [docs/PAPER_V3_DRAFT.md](docs/PAPER_V3_DRAFT.md), [docs/NEXT_PHASE_PLAN.md](docs/NEXT_PHASE_PLAN.md), [docs/PAPER_FUSED_DRAFT.md](docs/PAPER_FUSED_DRAFT.md), [docs/PAPER_DRAFT.md](docs/PAPER_DRAFT.md)
+- **Architecture & Cluster Guides:** [docs/HLD.md](docs/HLD.md), [docs/LLD.md](docs/LLD.md), [docs/BUILD.md](docs/BUILD.md), [docs/CLUSTER.md](docs/CLUSTER.md), [docs/EXPERIMENT_PROTOCOL.md](docs/EXPERIMENT_PROTOCOL.md)
+
+## Reproduce & Test
+
+Use Python 3.11 (`../.venv`, PyTorch 2.8.0, Transformers 4.56.2) and Rust 1.91.0 (see [docs/CLUSTER.md](docs/CLUSTER.md)):
 
 ```bash
-source scripts/native_env.sh
+# Unit tests (Python + Rust workspace)
 PYTHONPATH=bench ../.venv/bin/python -m pytest tests bench/tests -q
 cargo +1.91.0 test --workspace
-sbatch scripts/cluster/endpoint_smoke.sbatch
-sbatch scripts/pilot_transfer.sbatch
-# After the job completes, substitute its actual job ID:
-../.venv/bin/python scripts/check_handoff_equivalence.py \
-  results/pilot-transfer-JOBID.jsonl --expected-prompts 9
+
+# Re-run v3 H200 evaluation bundles (Slurm, <=8 GPUs)
+sbatch scripts/bundle1_v2_and_quality.sbatch      # 1x H200: kernel parity, hard 16K-64K RULER, 8K PPL
+sbatch scripts/bundle2_ablation.sbatch            # 2x H200: 6-way causal ablation
+sbatch scripts/bundle2_final_remote.sbatch        # 2x H200: 900-prompt remote RDMA matrix
+sbatch scripts/bundle2_final_local.sbatch         # 1x H200: 900-prompt local parity matrix
+sbatch scripts/bundle3_streaming.sbatch           # 2x H200: prefill-overlapped streaming & 25-400G regimes
+sbatch scripts/bundle4_swarm_8gpu.sbatch          # 8x H200: multi-agent swarms & 4P-4D adaptive serving
+
+# Aggregate all v3 results and regenerate report figures
+../.venv/bin/python scripts/analyze_v3_campaign.py
+../.venv/bin/python report/make_report_figures.py
 ```
 
-`native_env.sh` explicitly sets both PyTorch allocator environment aliases to
-`expandable_segments:False` before Python starts. Both workers log these settings;
-transfer runs reject the known incompatible setting and never fall back to host
-staging or TCP. TCP payloads are available only as labeled diagnostics.
-
-After the pilot passes, freeze the actual source and installed native extension
-and run the fixed final matrix:
-
-```bash
-../.venv/bin/python scripts/freeze_run.py --native --out runs/final-YYYYMMDD
-../.venv/bin/python runs/final-YYYYMMDD/source/scripts/verify_frozen_run.py runs/final-YYYYMMDD
-BONSAI_RUN_DIR="$PWD/runs/final-YYYYMMDD" sbatch runs/final-YYYYMMDD/source/scripts/final_matrix.sbatch
-PYTHONPATH=bench ../.venv/bin/python -m bonsai_bench.analysis \
-  runs/final-YYYYMMDD/results/*.jsonl \
-  --manifest runs/final-YYYYMMDD/data/ruler/final/*/niah*.jsonl \
-  --require-complete-final --out results/analysis-final
-```
-
-The matrix has nine task/context cells, seven conditions and 100 prompts per
-cell: **6,300 predictions, including 2,700 native transferred continuations**.
-Failures remain in JSONL; missing cells cannot satisfy the complete-final check.
-All generated figures default to PNG.
-
-## Documentation
-
-- [Execution plan and completed acceptance gates](docs/EXECUTION_PLAN.md)
-
-- [Frozen experiment protocol](docs/EXPERIMENT_PROTOCOL.md)
-- [Paired quality analysis, uncertainty and measurement scopes](docs/ANALYSIS.md)
-- [Current paper draft and limitations](docs/PAPER_DRAFT.md)
-- [Native cluster build and observed validation jobs](docs/CLUSTER.md)
-- [High-level architecture](docs/HLD.md), [Rust interfaces](docs/LLD.md),
-  [build guide](docs/BUILD.md), [control plane](docs/CONTROL_PLANE.md)
-
-Architecture documents include optional designs such as adaptive precision and
-pipelining. These features are outside the frozen sequential core experiment;
-only explicitly recorded execution evidence establishes that a path ran.
+`scripts/native_env.sh` sets `expandable_segments:False` before Python starts; transfer runs never fall back to host staging or TCP. Historical baseline campaigns (`runs/final-20261107`, `runs/fused-20261108`, `results/analysis-final`) remain untouched alongside the v3 bundles (`runs/bundle{1,3,4}-20261214`, `runs/fused-final-20261214`, `results/analysis-v3`).

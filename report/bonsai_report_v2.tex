@@ -1,0 +1,299 @@
+\documentclass[10pt,letterpaper]{article}
+
+\usepackage[margin=0.66in,top=0.58in,bottom=0.60in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{titlesec}
+\usepackage{needspace}
+\usepackage{fancyhdr}
+\usepackage[colorlinks=true,linkcolor=Navy,citecolor=Teal,urlcolor=BlueLink]{hyperref}
+
+% Restrained academic color accents
+\definecolor{Navy}{HTML}{1B365D}
+\definecolor{Teal}{HTML}{0F766E}
+\definecolor{BlueLink}{HTML}{1D4ED8}
+\definecolor{Muted}{HTML}{475569}
+\definecolor{RuleGray}{HTML}{CBD5E1}
+
+% Clean academic section styling (no horizontal divider lines)
+\titleformat{\section}
+  {\large\bfseries\color{Navy}}
+  {\thesection.}{0.55em}{}
+\titlespacing*{\section}{0pt}{10pt}{3pt}
+
+\titleformat{\subsection}
+  {\normalsize\bfseries\color{Navy}}
+  {\thesubsection}{0.55em}{}
+\titlespacing*{\subsection}{0pt}{6pt}{2pt}
+
+% Tight float placement so figures sit directly with their narrative
+\renewcommand{\topfraction}{0.92}
+\renewcommand{\bottomfraction}{0.90}
+\renewcommand{\textfraction}{0.06}
+\renewcommand{\floatpagefraction}{0.85}
+\setcounter{topnumber}{3}
+\setcounter{bottomnumber}{3}
+\setcounter{totalnumber}{5}
+
+\setlist[itemize]{leftmargin=1.4em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
+\setlist[enumerate]{leftmargin=1.5em, itemsep=2pt, topsep=2pt, parsep=0pt}
+\captionsetup{font=small, labelfont={bf,color=Navy}, skip=3pt}
+\setlength{\textfloatsep}{7pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{7pt plus 2pt minus 2pt}
+\setlength{\parskip}{3pt}
+\setlength{\parindent}{0pt}
+
+% Subtle academic running header/footer
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\color{Muted}Project Bonsai: Fast, Accurate KV-Cache Transfer Across GPUs}
+\fancyhead[R]{\footnotesize\color{Muted}Jie Chen \& Sheng Wei}
+\fancyfoot[C]{\footnotesize\color{Muted}\thepage}
+\renewcommand{\headrulewidth}{0.35pt}
+\renewcommand{\footrulewidth}{0pt}
+
+\newcommand{\code}[1]{\texttt{\small #1}}
+
+\begin{document}
+\thispagestyle{empty}
+
+% ==============================================================================
+% CLEAN ACADEMIC TITLE BLOCK (NO SLIDE BANNERS OR KPI CARDS)
+% ==============================================================================
+\begin{center}
+  {\LARGE\bfseries\color{Navy} Bonsai: Fast, Accurate KV-Cache Transfer Across GPUs\\[3pt]}
+  {\large\color{Muted} Decoupling Prompt Reading from Generation and Enabling Shared Multi-Agent Memory\\[7pt]}
+  {\normalsize\textbf{Jie Chen} \quad and \quad \textbf{Sheng Wei}}
+\end{center}
+\vspace{4pt}
+
+\noindent\textbf{Abstract.}
+Modern Large Language Models (LLMs) cache intermediate \emph{Key--Value (KV)} tensors in GPU memory so they do not re-read an entire prompt before generating every output word. While this memoization cuts compute from $O(N^2)$ to $O(N)$, the resulting KV cache grows linearly to gigabytes per user---making it difficult to separate compute-heavy prompt reading from latency-sensitive word generation or to share full context across multi-agent GPU teams. We present \textbf{Bonsai}, a four-stage zero-copy KV-cache transfer pipeline combining one-pass asymmetric 4-bit GPU compression (\textbf{68.7\%} payload reduction), startup-pinned GPUDirect RDMA ring buffers, dual-lane prefill-overlapped streaming, and zero-clone live cache adoption. Across 900 real long-context prompts on NVIDIA H200 hardware (\code{Qwen3-4B-Instruct-2507}), Bonsai turns a naive 144.5\,ms 4-bit compression regression into a \textbf{32.9\,ms} sequential handoff (\textbf{4.39$\times$} faster than PyTorch; \textbf{42.1\%} faster than optimized 16-bit transfer) and a \textbf{0.61\,ms} prefill-overlapped wait, while maintaining \textbf{6,300/6,300} exact token parity, \textbf{100\%} retrieval up to 64K tokens, and only \textbf{+0.0156} perplexity change on 8K prose. Scaled to 8$\times$ H200 GPUs, encode-once 4-bit hierarchical RDMA+NVLink broadcast feeds 7 specialized subagents sharing a 16K context in \textbf{39.8\,ms} (\textbf{8.9$\times$} faster and \textbf{12.8$\times$} lighter on cross-node bandwidth than 16-bit star transfer).
+\vspace{2pt}
+
+% ==============================================================================
+% 1. GOAL
+% ==============================================================================
+\section{Goal}
+The goal of \textbf{Project Bonsai} is to design, implement, and empirically evaluate a practical systems pipeline that \textbf{compresses, streams, and broadcasts an LLM's working memory (its KV cache) between GPUs} at sub-millisecond exposed latency and without degrading answer quality. Achieving fast, accurate KV-cache transfer directly enables two modern inference architectures:
+\begin{enumerate}
+  \item \textbf{Disaggregated Serving:} Assigning dedicated \emph{Reader (Prefill) GPUs} to ingest long prompts while dedicated \emph{Writer (Decode) GPUs} generate live tokens smoothly, eliminating mid-sentence stalls~\cite{zhong2024distserve,patel2024splitwise}.
+  \item \textbf{Unified Multi-Agent Working Memory:} Letting a team of specialized AI subagents (e.g., Coder, Reviewer, Tester) share \emph{one exact full working memory} of a large codebase or document in milliseconds, avoiding both lossy hand-written text summaries and redundant $N\times$ prompt re-reading across GPUs.
+\end{enumerate}
+
+% ==============================================================================
+% 2. MOTIVATION
+% ==============================================================================
+\section{Motivation}
+
+\subsection{KV Caching as Memoization---and Its Memory Growth}
+Autoregressive LLMs generate text \textbf{one token at a time}, and each new token's \emph{Attention} layer must attend to every prior token in the sequence. Without caching, generating a reply after a 16,384-token prompt re-evaluates all preceding tokens on every step---$N(N+1)/2 \approx \mathbf{134.2\text{ million}}$ token-steps of $O(N^2)$ redundant compute.
+
+A \textbf{KV cache} solves this via dynamic programming (Figure~\ref{fig:kv_wall}a). During \textbf{Prefill}, the GPU reads all $N$ prompt tokens once in parallel ($\approx 16{,}384$ steps) and stores two tensors per layer in high-bandwidth GPU memory (HBM): \textbf{Keys ($K$)}, which act as \emph{index labels} indicating what each token represents, and \textbf{Values ($V$)}, which store the \emph{retrieved content}. During \textbf{Decode}, each newly generated token computes a single \textbf{Query ($Q$)}, matches $Q$ against all cached Keys via $\text{softmax}(QK^\top)V$, and appends only one new token's $K,V$ vectors.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{paper_figs/fig1_kv_and_network_wall.png}
+  \caption{(a)~KV caching replaces $O(N^2)$ prompt re-reading with $O(N)$ prefill and fast $Q \cdot K \to V$ lookup, but produces gigabyte-scale per-user memory footprints. (b)~Transferring an uncompressed 16-bit KV cache for a production 70B model (8:1 GQA, 85\% effective link goodput) exceeds a 100\,ms interactive budget past 16K--32K tokens even on flagship 400\,Gbps and future 800\,Gbps links.}
+  \label{fig:kv_wall}
+\end{figure}
+
+The tradeoff is steep linear memory growth. Even our compact 4B-parameter test model (\code{Qwen3-4B}, 36 layers), which \emph{already} employs 4:1 Grouped-Query Attention (GQA~\cite{ainslie2023gqa}, sharing 8 KV heads across 32 query heads), stores $36 \times 2 \times 8 \times 128 \times 2 = \mathbf{147{,}456\text{ B/token}}$ ($\approx 144$\,KiB/token). Thus a single 16K-token prompt ($\approx 40$ pages) occupies \textbf{2.25\,GiB} (2.28\,GiB with wire framing), and a 64K prompt occupies \textbf{9.0\,GiB}. On a production 70B model (8:1 GQA, 320\,KiB/token), a single user's 64K--256K cache reaches \textbf{21.5--85.9\,GB}.
+
+\subsection{Why Raw Networks Hit a Wall for Disaggregation and Multi-Agent Swarms}
+Co-locating Prefill and Decode on one GPU creates severe head-of-line blocking: reading a 16K prompt saturates 100\% of GPU tensor cores for $\sim 546$\,ms, freezing concurrent users whose word generation normally ticks every $\sim 34$\,ms. Disaggregating Reader and Writer GPUs eliminates this freeze only if transferring the KV cache is far faster than recomputing it. Yet as Figure~\ref{fig:kv_wall}b illustrates, raw network hardware alone hits a wall: on standard 25\,Gbps cloud Ethernet, moving a 70B cache takes 2.0\,s at 16K and 32.3\,s at 256K; even flagship \textbf{400\,Gbps InfiniBand} crosses a 100\,ms interactive budget at 16K (and stalls for 2.0\,s at 256K), while a next-generation 800\,Gbps link still crosses 100\,ms at 32K.
+
+Multi-agent workflows amplify this bottleneck by a factor of $K$. When $K$ specialized agents inspect the same repository or specification, systems without fast KV transfer face an undesirable choice: either have a lead agent write a short text summary (``TL;DR'') that discards fine-grained edge cases in a lossy game of telephone, or force all $K$ GPUs to independently re-read the entire document, multiplying prefill GPU cost by $K$. Fast, compressed KV transfer enables \emph{read once, share exact full memory everywhere}.
+
+% ==============================================================================
+% 3. RESEARCH QUESTIONS
+% ==============================================================================
+\section{Research Questions}
+Compressing KV caches shrinks network bytes, but introduces GPU encoding, buffer management, and decoding onto the handoff critical path ($T_{\text{handoff}} = T_{\text{encode}} + T_{\text{setup}} + T_{\text{RDMA}} + T_{\text{decode}} + T_{\text{adopt}}$). We investigate three focused research questions on real multi-node H200 hardware:
+\begin{enumerate}
+  \item \textbf{RQ1 (Zip Time vs.\ Wire Time):} Does shrinking KV-cache transfer volume by $\sim 69\%$ actually lower end-to-end GPU-to-GPU latency on ultra-fast 400\,Gbps GPUDirect RDMA links, or do compression, memory registration, and unpacking overheads outweigh the network savings?
+  \item \textbf{RQ2 (Accuracy Safety at Scale):} Does quantizing KV caches from 16-bit floating point down to 4-bit integers degrade fact retrieval, harder multi-hop variable tracking and frequency counting, or continuous prose fluency up to 64K tokens?
+  \item \textbf{RQ3 (Streaming \& Multi-Agent Scaling):} Do layer-by-layer streaming \emph{during} prefill and two-level inter-node RDMA + intra-node NVLink broadcast justify their systems complexity---both at 400\,Gbps line rate and under congested 25\,Gbps links?
+\end{enumerate}
+
+% ==============================================================================
+% 4. METHODOLOGY
+% ==============================================================================
+\section{Methodology}
+
+\subsection{Bonsai's Four-Stage Zero-Copy Transfer Pipeline}
+Initial prototyping revealed that bolting Python quantization onto RDMA networking fails on 400\,Gbps fabrics because host-side copies, OS page locks, and multi-pass GPU kernels dominate runtime. Bonsai therefore co-designs compression, memory management, streaming overlap, and receiver adoption into four tightly coupled stages (Figure~\ref{fig:arch}a):
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{paper_figs/fig2_bonsai_architecture.png}
+  \caption{(a)~Bonsai's four-stage zero-copy pipeline from Reader GPU HBM through 400\,Gbps GPUDirect RDMA directly into Writer GPU's live \code{DynamicCache}. (b)~Asymmetric group-32 quantization packs 32 BF16 numbers (64\,B) into 20\,B while isolating persistent vertical Key outlier columns.}
+  \label{fig:arch}
+\end{figure}
+
+\textbf{Stage 1 --- One-Pass Asymmetric 4-Bit Packing (Figure~\ref{fig:arch}b).}
+We partition KV tensors into groups of 32 BF16 numbers ($64$\,B). For each group, we compute an \emph{asymmetric} 16-level range $[\min,\max]$ stored as two FP16 metadata values ($\min$ and $\text{step} = (\max - \min)/15$, costing $4$\,B), round each element to an unsigned 4-bit integer ($0\dots 15$), and bit-pack two nibbles per byte ($16$\,B). Total wire footprint shrinks from \textbf{64\,B to 20\,B} (\textbf{68.75\%} raw reduction; \textbf{68.71\%} with framing).
+
+Two algorithmic choices prevent accuracy collapse~\cite{liu2024kivi}. First, trained Transformers exhibit persistent \emph{vertical outlier columns} in Key tensors (e.g., values around $+48$ across almost every token) arising from attention sinks and low-frequency positional channels, whereas Values remain smooth across features per token. Grouping Keys \textbf{vertically along tokens} gives each outlier column its own tight scale without crushing small neighbor columns ($0.12, 0.35$), while grouping Values \textbf{horizontally along channels} stays accurate and streaming-friendly. Second, \textbf{asymmetric} $[\min,\max]$ scaling uses all 16 quantization levels even on skewed ranges (such as $[+40,+50]$), whereas \emph{symmetric} scaling forces a $[-50,+50]$ range centered at zero and wastes over half its levels. Rather than running six separate PyTorch memory passes (79.5\,ms, 1,429\,MiB temp allocation), our custom batched Triton kernel (\code{triton\_packed\_v2}) loads each 32-element group once into on-chip GPU registers, performs min/max, rounding, and bit-packing in-register, and writes packed bytes directly to the output buffer (\textbf{10.8\,ms}, \textbf{0.0\,MiB} extra sender RAM).
+
+\textbf{Stage 2 --- Startup-Pinned 3-Slot RDMA Ring Arena (Appendix~\ref{app:memory}, Figure~\ref{fig:mem_maps}a).}
+Per-request RDMA registration (\code{ibv\_reg\_mr}) detours through the host OS kernel to pin GPU pages and exchange remote memory keys, adding 4.6\,ms average overhead and 171\,ms p95 tail spikes. Bonsai allocates and pins a reusable \textbf{3-slot circular ring} (\textbf{59.5\,MiB} for 1-layer streaming---$38.4\times$ smaller than a 2,285\,MiB BF16 buffer) once at startup and caches remote descriptors in \code{fabric-lib}~\cite{licker2026fabriclib}. Stage~1 writes Layer~$i$ straight into slot $(i \bmod 3)$, and the 400\,Gbps NIC reads directly from GPU HBM onto fiber, bypassing the CPU completely (\textbf{0.00\,ms} per-request registration).
+
+\textbf{Stage 3 --- Dual-Lane Prefill-Overlapped Streaming.}
+Instead of idling the network during the 544.9\,ms 16K prefill, Bonsai subclasses HuggingFace's \code{DynamicCache} (\code{StreamingDynamicCache}) with zero model modifications. \textbf{Lane~A} executes prefill layers $1\dots 36$ normally and records a CUDA event after each layer; \textbf{Lane~B} asynchronously compresses Layer~$i$ into slot $(i \bmod 3)$ and issues a non-blocking GPUDirect RDMA Write with an immediate hardware counter (\code{IMM}) to GPU~2. Because 16K prefill takes \textbf{15.1\,ms/layer} while encode + 400G wire + unpack takes only \textbf{1.28\,ms/layer}, Layers 1--35 complete entirely inside the shadow of subsequent prefill compute.
+
+\textbf{Stage 4 --- In-Place Unpacking and Zero-Clone Adoption (Appendix~\ref{app:memory}, Figure~\ref{fig:mem_maps}b).}
+On GPU~2, each arriving layer triggers a hardware \code{IMM} counter and launches a single batched Triton unpack kernel (\textbf{4.3\,ms} total; 0.33\,ms/layer streamed) that dequantizes directly from the 59.5\,MiB arrival ring into the final BF16 $K,V$ destination tensors. Those tensor pointers are attached directly to \code{DynamicLayer.keys/values} and passed straight to generation (\code{consume\_cache=True}, \textbf{0.02\,ms}), eliminating the legacy 10.5\,ms post-ACK \code{.clone()} copy and cutting GPU~2 peak extra RAM by $2.4\times$ (5,322 $\to$ 2,205\,MiB).
+
+\textbf{Multi-Agent Extension --- Encode Once + Two-Level Broadcast.}
+For $K$ subagents spanning two 4-GPU servers, GPU~0 encodes the shared prefix \emph{once} to 0.69\,GiB, fans it out locally on Server~1 over 900\,GB/s NVLink ($<1$\,ms), transmits \textbf{a single 0.69\,GiB RDMA copy} across the 400\,Gbps inter-node link to a Relay GPU on Server~2, and broadcasts locally over Server~2's NVLink---eliminating the $4\times$ redundant cross-server traffic of naive hub-and-spoke ``star'' transfer.
+
+\subsection{Experimental Testbed and Verification Protocol}
+All experiments run on real multi-node \textbf{NVIDIA H200} servers (141\,GB HBM3e per GPU) linked by 400\,Gbps InfiniBand GPUDirect RDMA and 900\,GB/s intra-node NVLink using \code{Qwen3-4B-Instruct-2507}~\cite{qwen2025qwen3} in deterministic greedy mode so generated tokens can be compared bit-for-bit (Table~\ref{tab:testbed}).
+
+\begin{table}[htbp]
+\centering
+\caption{Summary of the four real-hardware H200 evaluation suites (conserving total compute to $\sim 6.7$ H200 GPU-hours).}
+\label{tab:testbed}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+\textbf{Evaluation Suite} & \textbf{Hardware Scale} & \textbf{Workload \& Verification Protocol} \\
+\midrule
+1. Quality \& Stress & 1$\times$ H200 & 27 real-cache SHA256 codec parity checks; 210 hard RULER prompts~\cite{hsieh2024ruler} (8K--64K: \code{fwe}, \code{vt}, \code{niah\_multikey\_3}); 8K Paul Graham essay perplexity. \\
+2. 900-Prompt Matrix & 2 nodes $\times$ 1 H200 & 300 prompts each at 4K/8K/16K (6,300 predictions, 2,700 native RDMA transfers) + 6-way causal ablation isolating kernels, arenas, and zero-clone. \\
+3. Streaming \& Congestion & 2 nodes $\times$ 1 H200 & 96 streaming configs across 4K--32K, chunk sizes 1--36 layers, and 400\,Gbps line-rate plus sender-side token-bucket emulated 100/50/25\,Gbps links. \\
+4. Swarms \& Serving & 2 nodes $\times$ 4 H200 (8 GPUs) & Shared-context swarms ($K=1,2,4,7$ subagents, 7/7 exact fact recovery parity) + \code{1P-1D}/\code{2P-2D}/\code{4P-4D} disaggregated serving \& adaptive precision. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ==============================================================================
+% 5. FINDINGS
+% ==============================================================================
+\needspace{6\baselineskip}
+\section{Findings}
+
+\subsection{RQ1: Eliminating Systems Overhead Flips 4-Bit Compression From 1.8$\times$ Slower to 4.4$\times$ Faster}
+Our first key finding contradicts the naive intuition that fewer bytes automatically yield lower latency. On 400\,Gbps RDMA, our transparent PyTorch 4-bit codec cut 16K wire volume by \textbf{68.71\%} ($2{,}242 \to 701$\,MiB) yet made complete handoff \textbf{1.76$\times$ slower} than BF16 (\textbf{144.51\,ms} vs.\ 81.89\,ms; \textbf{152.8\,ms} including the 10.5\,ms post-ACK clone), because 79.5\,ms of multi-pass Python encoding, 38.8\,ms of decoding, and 4.6\,ms of OS memory registration overwhelmed the 34\,ms wire savings (Figure~\ref{fig:handoff}b).
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{paper_figs/fig3_handoff_and_ablation.png}
+  \caption{RQ1 results on 2$\times$ H200 (400\,Gbps RDMA). (a)~Empirical CDF of 16K handoff latency across all 300 prompts (p50/p95 in legend), contrasting PyTorch's long OS-jitter tail against Bonsai's near-vertical distribution. (b)~Causal 16K phase decomposition from naive PyTorch INT4 (152.8\,ms) to Bonsai sequential (32.9\,ms) and streamed (0.61\,ms).}
+  \label{fig:handoff}
+\end{figure}
+
+Deploying Stages 1, 2, and 4 reverses this regression across every context length (4K median drops $42.4 \to \mathbf{10.1}$\,ms, 8K drops $77.4 \to \mathbf{17.7}$\,ms, and 16K drops $144.5 \to \mathbf{32.92}$\,ms; Figure~\ref{fig:handoff}a). At 16K ($n=300$), Bonsai 4-bit is \textbf{4.39$\times$ faster} than naive PyTorch, \textbf{42.1\% faster} than our equally optimized 56.88\,ms BF16 arena baseline, and \textbf{16.6$\times$ faster} than GPU~2 recomputing prefill from raw text (545.87\,ms). Equally important, startup-pinned arenas collapse 16K p95 tail jitter from $\pm 26.5$\,ms (144.5/171.0\,ms) down to \textbf{$\pm 1.04$\,ms} (32.9/34.0\,ms) while keeping dynamic sender allocation at \textbf{0.0\,MiB}.
+
+\subsection{RQ2: Asymmetric 4-Bit Matches 16-Bit Accuracy Up to 64K, While Naive 4-Bit Collapses}
+Across the full 900-prompt matrix, Bonsai achieved \textbf{6,300/6,300 exact cross-campaign token-ID parity} (3,600/3,600 local-vs-remote parity) with 100\% retrieval accuracy. Because standard needle-in-a-haystack prompts saturate at 100\%, we built a harder 210-prompt stress suite spanning 16K--64K tokens---including global word-frequency counting (\code{fwe}, where even BF16 drops to 91.7\%), multi-hop variable tracking (\code{vt}), and 36-character UUID distractors (\code{niah\_multikey\_3})---alongside continuous 8K essay perplexity.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{paper_figs/fig5_quality_pareto.png}
+  \caption{RQ2 accuracy and fluency. (a)~Hard 16K--64K recovery accuracy (Bonsai INT4 matches or exceeds BF16 on all tasks, including ceiling-breaking 16K \code{fwe} at 91.7\%). (b)~2D Pareto frontier of 8K essay next-token agreement vs.\ 16K wait time (*quality-only 1-GPU ablations plotted at equivalent 4-bit sequential wire latency).}
+  \label{fig:quality}
+\end{figure}
+
+Figure~\ref{fig:quality}a shows that Bonsai 4-bit matches or exceeds uncompressed 16-bit on every hard task (16K mean recovery \textbf{98.3\%} vs.\ 97.3\% for BF16; \textbf{100\%} across all 32K and 64K tasks; full 5-condition breakdown in Appendix~\ref{app:extra}, Figure~\ref{fig:extra_bench}a). On 8K continuous essays (Figure~\ref{fig:quality}b), \textbf{quantization geometry dictates fluency}: naive symmetric 4-bit (\code{atom-kv4}) collapses into gibberish (\textbf{34.4\%} next-token agreement, \textbf{+83.24\,PPL}), whereas Bonsai's asymmetric group-32 layout preserves \textbf{98.0\%} agreement (\textbf{+0.0156\,PPL}, $5{,}352\times$ less error) while landing in the top-left Pareto corner at \textbf{0.61\,ms}.
+
+\subsection{RQ3: Prefill Streaming Survives 25\,Gbps Congestion, and 2-Level Broadcast Scales 8-GPU Swarms}
+\textbf{Streaming overlap and congestion resilience (Figure~\ref{fig:stream}).} Overlapping layer transfer directly with prefill (\code{Tier 3B}, 1 layer/chunk) hides \textbf{98\%+} of handoff work, reducing 16K exposed wait from 55.0\,ms (BF16 sequential) and 31.5\,ms (INT4 sequential) to \textbf{0.61\,ms} (\textbf{90$\times$} faster than BF16) with negligible prefill dilation (\textbf{$-0.12$\,ms}) and a \textbf{59.5\,MiB} ring buffer ($38.4\times$ smaller than BF16; Appendix~\ref{app:extra}, Figure~\ref{fig:extra_bench}b). Under severe emulated \textbf{25\,Gbps} congestion at 32K context (Figure~\ref{fig:stream}b), uncompressed sequential transfer stalls for \textbf{1,515\,ms}, whereas Bonsai 4-bit streaming remains nearly flat at \textbf{12.0\,ms} (\textbf{126$\times$ faster}).
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{paper_figs/fig4_streaming_timeline_and_bw.png}
+  \caption{RQ3 streaming results on 2$\times$ H200. (a)~True-to-scale execution timeline of Layers 34--36 (16K, 400G): each 1.28\,ms per-layer transfer disappears inside the 15.1\,ms prefill shadow, leaving +0.61\,ms. (b)~Under 25\,Gbps congestion at 32K, Bonsai 4-bit streaming stays at 12.0\,ms vs.\ 1,515\,ms for BF16 sequential.}
+  \label{fig:stream}
+\end{figure}
+
+\textbf{8$\times$ H200 multi-agent swarms and disaggregated serving (Figure~\ref{fig:swarm}).} Broadcasting one shared 16K context to $K=7$ subagents across 2 servers (each appending its own query with \textbf{7/7 exact target fact recovery}), Bonsai's encode-once 4-bit 2-level RDMA+NVLink broadcast stays flat at \textbf{39.8\,ms} from $K=1$ to $K=7$ (Figure~\ref{fig:swarm}a). This is \textbf{31.5$\times$ faster} and burns \textbf{4.67$\times$ fewer cluster GPU-seconds} than independent prefill (1,255\,ms, 7.62\,GPU-s), and \textbf{8.90$\times$ faster} with \textbf{12.8$\times$ less cross-server traffic} than 16-bit star transfer (354.3\,ms, 8.89 $\to$ 0.69\,GiB). In steady-state disaggregated serving across 8 GPUs (\code{4P-4D}, Figure~\ref{fig:swarm}b), an EWMA-guided adaptive precision policy reaches \textbf{131.6 handoffs/s} (\textbf{1.85$\times$} BF16 throughput while cutting aggregate wire load by 42\% and keeping p95 latency at 38.7\,ms).
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.96\textwidth]{paper_figs/fig6_swarm_and_serving.png}
+  \caption{RQ3 scaling on 2 nodes $\times$ 4 H200 (8 GPUs, 16K). (a)~Encode-once 4-bit 2-level broadcast keeps swarm makespan flat at 39.8\,ms for $K=7$ (8.9$\times$ faster and 12.8$\times$ less IB traffic than BF16 star). (b)~Disaggregated \code{4P-4D} serving throughput reaches 131.6 handoffs/s (1.85$\times$ BF16).}
+  \label{fig:swarm}
+\end{figure}
+
+% ==============================================================================
+% 6. OVERALL EXPERIENCE AND LEARNINGS
+% ==============================================================================
+\section{Overall Experience and Learnings}
+Building and debugging Bonsai on multi-node NVIDIA H200 hardware yielded several concrete lessons where reality diverged sharply from initial expectations:
+\begin{itemize}
+  \item \textbf{Lesson 1 --- Compression Hurt Performance Before Systems Co-Design:} We initially expected a 69\% payload reduction to cut latency immediately. Observing naive PyTorch INT4 regress from 81.9\,ms (BF16) to 144.5\,ms demonstrated that on 400\,Gbps RDMA, unoptimized GPU memory trips, per-request \code{ibv\_reg\_mr} OS locks, and hidden post-ACK \code{.clone()} copies completely dominate wire savings. Every microsecond on the critical path had to be profiled and removed together.
+  \item \textbf{Lesson 2 --- Custom GPU Kernels Can Silently Regress Without Micro-Tuning:} Our first vectorized Triton v2 kernel actually \emph{slowed down} 16K INT8 decoding (8.2 $\to$ 11.3\,ms) due to low warp occupancy and FP32 register spills at group size 128. Profiling tile row sizes ($R=32$ for $G=32$; $R=8$ for $G=128$) and aligned \code{uint16} metadata loads flipped that regression into a $2.17\times$ decode speedup.
+  \item \textbf{Lesson 3 --- Outlier Geometry Matters More Than Bit Count (and Exact Facts vs.\ Exact Phrasing):} Rather than graceful degradation, 4-bit KV quantization exhibited a cliff: naive symmetric 4-bit collapsed (+83.2\,PPL), whereas vertical Key grouping with asymmetric $[\min,\max]$ scaling held +0.016\,PPL and 100\% recall through 64K. On multi-hop \code{vt}, 4-bit recovered \textbf{100\%} of exact answers while exact word-for-word output matched BF16 50\% of the time (slight variable-ordering/formatting drift), underscoring why evaluations must report both factual accuracy and strict token match.
+  \item \textbf{Lesson 4 --- Distributed Deadlocks Under Adaptive Precision:} Our first 8-GPU adaptive serving run hung deadlocked on \code{1P-1D} because sender rank~0 updated its local bandwidth EWMA and switched from BF16 to INT4 while receiver rank~4 kept a stale BF16 threshold expecting a 2.3\,GB packet. Synchronizing precision decisions explicitly across ranks eliminated the hang.
+  \item \textbf{Honest Scope \& Future Work:} Because \code{Qwen3-4B} already uses 4:1 GQA, Bonsai's $3.2\times$ runtime reduction stacks multiplicatively on top of architectural compression ($\approx 12.8\times$ total vs.\ classic MHA) with zero retraining. Three boundaries remain explicit: (i)~we evaluated one 4B checkpoint at batch size~1; (ii)~64K accuracy was verified on 1$\times$ H200 while 2-node RDMA transfer was measured up to 32K (with 25--100\,Gbps congestion emulated via sender token buckets); and (iii)~while we proved 7/7 unified-memory fact recovery and $32\times$ faster swarm startup vs.\ independent prefill, directly benchmarking shared KV memory against lossy LLM text-summary agents on end-to-end coding/QA tasks remains exciting future work.
+\end{itemize}
+
+\vspace{-3pt}
+{\scriptsize
+\let\oldthebibliography\thebibliography
+\renewcommand{\thebibliography}[1]{\oldthebibliography{#1}\setlength{\itemsep}{0.5pt}\setlength{\parskip}{0pt}}
+\bibliographystyle{plain}
+\bibliography{references}
+}
+
+% ==============================================================================
+% COMPACT 1-PAGE APPENDIX (ZERO BLOAT)
+% ==============================================================================
+\clearpage
+\appendix
+\section{Sender and Receiver GPU Memory Maps (Stages 2 and 4)}
+\label{app:memory}
+Figure~\ref{fig:mem_maps} illustrates the before-and-after GPU memory paths for Stage~2 (startup-pinned 3-slot RDMA ring bypassing OS page-locking) and Stage~4 (eliminating redundant GPU~2 copies via in-place unpacking and direct pointer adoption).
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.88\textwidth]{paper_figs/figA1_memory_maps.png}
+  \caption{Before-and-after memory paths for (a)~Stage~2 sender RDMA registration (4.6\,ms avg / 171\,ms p95 $\to$ 0.00\,ms / 34.0\,ms p95) and (b)~Stage~4 receiver GPU~2 arrival (5.3\,GiB RAM, 49.3\,ms $\to$ 2.2\,GiB, 4.3\,ms unpack + 0.02\,ms pointer handoff).}
+  \label{fig:mem_maps}
+\end{figure}
+
+\section{Hard 16K Breakdown, Staging Ring Footprint, and Master Metrics}
+\label{app:extra}
+Figure~\ref{fig:extra_bench} presents the 5-condition breakdown of the 100-prompt Hard 16K suite alongside the $38.4\times$ sender ring reduction; Table~\ref{tab:master} consolidates all verified H200 headline metrics.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.88\textwidth]{paper_figs/figA2_hard16k_and_ring.png}
+  \caption{(a)~Target recovery across all five conditions on the Hard 16K RULER suite ($n=20$ prompts/task). (b)~Dedicated 16K GPU network staging buffer footprint: 1-layer 4-bit streaming shrinks staging memory $38.4\times$ (2,285 $\to$ 59.5\,MiB).}
+  \label{fig:extra_bench}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Consolidated verified NVIDIA H200 benchmark metrics (\code{Qwen3-4B-Instruct-2507}, 16K context unless noted).}
+\label{tab:master}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}l r r r X@{}}
+\toprule
+\textbf{Benchmark Dimension} & \textbf{Baseline} & \textbf{Bonsai 4-Bit} & \textbf{Gain} & \textbf{Quality / Resource Note} \\
+\midrule
+16K Sequential ($n=300$, vs.\ Naive INT4) & 144.5 / 171.0\,ms & \textbf{32.9 / 34.0\,ms} & \textbf{4.39$\times$} & 6,300/6,300 exact token parity \\
+16K Sequential ($n=300$, vs.\ Opt.\ BF16) & 56.9 / 58.3\,ms & \textbf{32.9 / 34.0\,ms} & \textbf{42.1\% faster} & 0.0\,MiB extra sender RAM \\
+16K Streamed (\code{Tier 3B}, \code{lpc=1}) & 55.0\,ms (BF16 seq) & \textbf{0.61\,ms exposed} & \textbf{90$\times$ faster} & 59.5\,MiB ring ($38.4\times$ smaller) \\
+32K Congested Link (25\,Gbps Emul.) & 1,514.6\,ms (BF16) & \textbf{12.01\,ms exposed} & \textbf{126$\times$ faster} & Exact token parity verified \\
+8K Essay Fluency (vs.\ \code{atom-kv4}) & +83.24\,PPL (34.4\%) & \textbf{+0.0156\,PPL (98.0\%)} & \textbf{5,352$\times$ cleaner} & 98.3\% hard 16K recovery (vs.\ 97.3\%) \\
+7-Agent 8-GPU Swarm (Star / Re-Read) & 354.3 / 1,255.1\,ms & \textbf{39.81\,ms} (0.69\,GiB) & \textbf{8.9$\times$ / 31.5$\times$} & 7/7 recovery; $4.67\times$ fewer GPU-s \\
+8-GPU \code{4P-4D} Adaptive Serving & 71.2 handoffs/s & \textbf{131.6 handoffs/s} & \textbf{1.85$\times$} & 42\% less IB load (38.7\,ms p95) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\end{document}

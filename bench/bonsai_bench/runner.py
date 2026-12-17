@@ -140,17 +140,20 @@ def initialize_output(path, config, *, retry_failures=False):
     return fingerprint, complete
 
 
-def generate_prediction(model, tokenizer, state, sample):
+def generate_prediction(model, tokenizer, state, sample, *, consume_cache: bool = False,
+                        timings: dict[str, float] | None = None):
     ids = continue_from_prefill(model, state, sample["max_new_tokens"],
                                eos_token_id=model.generation_config.eos_token_id,
-                               pad_token_id=model.generation_config.pad_token_id)
+                               pad_token_id=model.generation_config.pad_token_id,
+                               consume_cache=consume_cache, timings=timings)
     generated = ids[0].tolist()
     text = tokenizer.decode(generated, skip_special_tokens=True)
     return {"generated_ids": generated, "prediction": text}
 
 
-def prediction(model, tokenizer, state, sample):
-    result = generate_prediction(model, tokenizer, state, sample)
+def prediction(model, tokenizer, state, sample, *, consume_cache: bool = False,
+               timings: dict[str, float] | None = None):
+    result = generate_prediction(model, tokenizer, state, sample, consume_cache=consume_cache, timings=timings)
     return {**result, "outputs": sample["outputs"], "score": score_prediction(result["prediction"], sample["outputs"])}
 
 
@@ -185,9 +188,31 @@ def remote_evaluate(channel, payload, model, state, sample, condition, precision
     start = time.perf_counter_ns()  # sender cache-ready through receiver-ready ACK
     packet = None
     encode_ms = 0.0
+    sender_phases = {
+        "encode_ms": 0.0,
+        "request_send_ms": 0.0,
+        "grant_wait_ms": 0.0,
+        "src_register_ms": 0.0,
+        "rdma_write_ms": 0.0,
+        "src_unregister_ms": 0.0,
+        "ack_wait_ms": 0.0,
+    }
     if condition == "transfer":
         spec = load_precision(precision, head_dim=head_dim(model))
-        packet, encode_ms = timed(device, lambda: codec.encode_cache(state.cache, spec))
+        arena = getattr(payload, "arena", None)
+        if arena is not None and hasattr(codec, "encode_cache_into"):
+            packet, encode_ms = timed(device, lambda: codec.encode_cache_into(state.cache, spec, arena.buffer))
+        else:
+            packet, encode_ms = timed(device, lambda: codec.encode_cache(state.cache, spec))
+            if arena is not None and packet.payload_nbytes <= arena.capacity_bytes:
+                t_copy0 = time.perf_counter_ns()
+                dst = arena.slice(0, packet.payload_nbytes)
+                dst.copy_(packet.buffer)
+                synchronize(device)
+                encode_ms += (time.perf_counter_ns() - t_copy0) / 1e6
+                from .packed import PackedCache
+                packet = PackedCache(dst, packet.metadata)
+        sender_phases["encode_ms"] = encode_ms
     inference_sample = {k: sample[k] for k in ("sample_id", "input_length", "max_new_tokens")}
     inference_sample["input_ids_sha256"] = sample["hashes"]["input_ids_sha256"]
     if condition == "text_refill":
@@ -199,21 +224,32 @@ def remote_evaluate(channel, payload, model, state, sample, condition, precision
                "sample": inference_sample, "first_token": int(state.next_token_logits.argmax(-1).item()), "tag": tag,
                "payload_bytes": packet.payload_nbytes if packet else 0,
                "metadata": packet.metadata if packet else None}
+    t_req0 = time.perf_counter_ns()
     channel.send_json(request)
+    t_req1 = time.perf_counter_ns()
+    sender_phases["request_send_ms"] = (t_req1 - t_req0) / 1e6
     if condition == "transfer":
         grant = channel.recv_json()
+        t_grant1 = time.perf_counter_ns()
+        sender_phases["grant_wait_ms"] = (t_grant1 - t_req1) / 1e6
         if grant.get("kind") != "grant":
             raise ValueError("expected receiver buffer grant")
         if payload.name == "fabric-lib":
-            payload.send(packet.buffer, grant)
+            send_timings = payload.send(packet.buffer, grant)
         else:
-            payload.send(packet.buffer, channel)
+            send_timings = payload.send(packet.buffer, channel)
+        if isinstance(send_timings, dict):
+            sender_phases.update(send_timings)
+    t_ack0 = time.perf_counter_ns()
     ack = channel.recv_json()
-    ack_ms = (time.perf_counter_ns() - start) / 1e6
+    ack_end = time.perf_counter_ns()
+    ack_ms = (ack_end - start) / 1e6
+    sender_phases["ack_wait_ms"] = (ack_end - t_ack0) / 1e6
+    sender_phases["handoff_ack_ms"] = ack_ms
     if ack.get("kind") != "ready":
         raise ValueError("expected receiver-ready acknowledgement")
     ready_bytes = channel.total_bytes
-    handoff_memory = memory(device)
+    handoff_memory = memory(device, getattr(payload, "registered_bytes", 0))
     handoff_memory["baseline_allocated_bytes"] = baseline["allocated_bytes"]
     handoff_memory["temporary_peak_allocated_bytes"] = max(0, handoff_memory["peak_allocated_bytes"] - baseline["allocated_bytes"])
     result = channel.recv_json()
@@ -228,15 +264,19 @@ def remote_evaluate(channel, payload, model, state, sample, condition, precision
     if condition == "text_refill":
         tcp_payload = payload_bytes  # text is carried in the counted JSON frame
     wire_bytes = handoff_control + (payload_bytes if packet is not None and payload.name == "fabric-lib" else 0)
-    return {**result["result"], "outputs": sample["outputs"],
-            "score": score_prediction(result["result"]["prediction"], sample["outputs"]),
+    res_body = dict(result["result"])
+    receiver_phases = res_body.pop("receiver_phases", ack.get("receiver_phases", {}))
+    return {**res_body, "outputs": sample["outputs"],
+            "score": score_prediction(res_body["prediction"], sample["outputs"]),
             "encode_ms": encode_ms, "decode_ms": ack["decode_ms"],
             "receiver_prefill_ms": ack.get("prefill_ms", 0.0), "handoff_ack_ms": ack_ms,
+            "sender_phases": sender_phases, "receiver_phases": receiver_phases,
             "payload_bytes": payload_bytes, "metadata_bytes": metadata_bytes,
             "control_bytes": handoff_control - tcp_payload - metadata_bytes,
             "wire_bytes": wire_bytes, "prediction_response_bytes": channel.total_bytes - ready_bytes,
             "transport": payload.name, "memory": memory(device), "handoff_memory": handoff_memory, "receiver_memory": ack["memory"],
-            "codec_backend": codec_backend, "wire_bytes_scope": "sender_cache_ready_to_receiver_ready_ack_application_frames_excludes_network_headers"}
+            "codec_backend": codec_backend, "arena_mode": getattr(payload, "arena_mode", "per_request"),
+            "wire_bytes_scope": "sender_cache_ready_to_receiver_ready_ack_application_frames_excludes_network_headers"}
 
 
 def main(argv=None):
@@ -252,6 +292,8 @@ def main(argv=None):
     ap.add_argument("--receiver", help="HOST:PORT for a separately launched bonsai_bench.worker")
     ap.add_argument("--transport", choices=["fabric-lib", "tcp_diagnostic"], default="fabric-lib")
     ap.add_argument("--nets-per-gpu", type=int, default=1)
+    ap.add_argument("--arena-bytes", type=int, default=0,
+                    help="pre-registered persistent GPU staging arena size in bytes (0 = legacy per-request MR)")
     ap.add_argument("--timeout", type=float, default=300)
     ap.add_argument("--limit", type=int)
     ap.add_argument("--warmup-samples", type=int, default=1,
@@ -283,7 +325,9 @@ def main(argv=None):
     source_hashes = {str(p.relative_to(Path(__file__).parent)): hashlib.sha256(p.read_bytes()).hexdigest()
                      for p in sorted(Path(__file__).parent.glob("*.py"))}
     get_codec_backend(args.codec_backend)  # Fail before loading a model if unavailable.
-    config = {"codec_backend": args.codec_backend, "warmup_samples": args.warmup_samples, "allocator_environment": allocator_env, "source_sha256": source_hashes, "condition_order": "per_sample_seeded_shuffle_v1", "model": args.model, "model_revision": args.revision, "conditions": conditions,
+    arena_mode = "persistent" if (remote and args.transport == "fabric-lib" and args.arena_bytes > 0) else "per_request"
+    config = {"codec_backend": args.codec_backend, "arena_mode": arena_mode, "arena_bytes": args.arena_bytes,
+              "warmup_samples": args.warmup_samples, "allocator_environment": allocator_env, "source_sha256": source_hashes, "condition_order": "per_sample_seeded_shuffle_v1", "model": args.model, "model_revision": args.revision, "conditions": conditions,
               "transport": args.transport if remote else "none", "nets_per_gpu": args.nets_per_gpu,
               "sample_hashes": [digest(s) for s in samples], "seed": 0, "git_commit": git_commit,
               "torch": torch.__version__, "transformers": transformers.__version__, "python": platform.python_version(),
@@ -301,15 +345,24 @@ def main(argv=None):
         sock = socket.create_connection((host, int(port)), args.timeout)
         sock.settimeout(args.timeout)
         channel = FramedSocket(sock)
-        payload = FabricPayload(torch.device(args.device).index or 0, args.nets_per_gpu, args.timeout) if args.transport == "fabric-lib" else TcpDiagnosticPayload()
+        payload = (
+            FabricPayload(
+                torch.device(args.device).index or 0, args.nets_per_gpu, args.timeout,
+                arena_bytes=args.arena_bytes, arena_role="source",
+            )
+            if args.transport == "fabric-lib" else TcpDiagnosticPayload()
+        )
         channel.send_json({"kind": "hello", "model": args.model, "revision": args.revision,
                            "codec_backend": args.codec_backend,
+                           "arena_mode": getattr(payload, "arena_mode", "per_request"),
                            "transport": args.transport, "run_fingerprint": fingerprint})
         hello = channel.recv_json()
         if hello.get("kind") != "hello" or hello.get("revision") != args.revision or hello.get("model") != args.model:
             raise ValueError("receiver model provenance differs")
         if hello.get("codec_backend", DEFAULT_BACKEND) != args.codec_backend:
             raise ValueError("receiver codec backend differs")
+        if hello.get("arena_mode", "per_request") != getattr(payload, "arena_mode", "per_request"):
+            raise ValueError("receiver arena mode differs")
     try:
         with Path(args.out).open("a", buffering=1) as output:
             tag = 0
@@ -371,6 +424,8 @@ def main(argv=None):
                         raise RuntimeError("prefill or remote condition failed; retained failure row and terminating")
                 del state, ids
     finally:
+        if payload is not None and hasattr(payload, "close"):
+            payload.close()
         if sock:
             sock.close()
 
